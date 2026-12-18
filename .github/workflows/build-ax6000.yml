@@ -1,50 +1,58 @@
 # =============================================================
 #  GitHub Actions 工作流:为 红米AX6000 (ubootmod) 编译 ImmortalWrt 25.12.2 定制固件
 #  内置:OpenClash + Tailscale + Watchcat + Wake-on-LAN
-#
-#  使用方法:
-#   1. 在 GitHub 新建一个仓库(公开仓库免费不限量;私有仓库每月免费2000分钟,也够用)
-#   2. 把本文件放到仓库的 .github/workflows/build-ax6000.yml 路径下
-#   3. 提交后,到仓库的 Actions 标签页 -> 左侧 "Build ImmortalWrt..." -> 右侧 "Run workflow"
-#   4. 等 10~20 分钟,完成后在页面底部 Artifacts 里下载编译好的 .itb 固件
-#
-#  ⚠️ 这是草稿:OpenClash 是第三方包,依赖解析可能需要按构建日志微调 1~2 次(把报错发我即可)
+#  v2:补全 OpenClash 官方依赖、修复 tmp 目录、重建本地 apk 索引
 # =============================================================
 
 name: Build ImmortalWrt 25.12.2 - Redmi AX6000 ubootmod
 
 on:
-  workflow_dispatch:   # 手动触发
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: 安装依赖工具
+      - name: 安装基础依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y zstd file
+          sudo apt-get install -y zstd file apk-tools || sudo apt-get install -y zstd file
 
-      - name: 下载 ImmortalWrt 25.12.2 Image Builder
+      - name: 下载并解压 ImmortalWrt 25.12.2 Image Builder
         run: |
           wget -q "https://downloads.immortalwrt.org/releases/25.12.2/targets/mediatek/filogic/immortalwrt-imagebuilder-25.12.2-mediatek-filogic.Linux-x86_64.tar.zst"
           tar --zstd -xf immortalwrt-imagebuilder-25.12.2-mediatek-filogic.Linux-x86_64.tar.zst
 
-      - name: 下载 OpenClash(官方仓库没有,需自带 v0.48.002 的 .apk 包)
+      - name: 下载 OpenClash v0.48.002 (.apk)
         run: |
           wget -q "https://github.com/vernesong/OpenClash/releases/download/v0.48.002/luci-app-openclash-0.48.002.apk" -O luci-app-openclash.apk
 
-      - name: 把 OpenClash 放进 Image Builder 本地包目录
+      - name: 准备本地包(放入 OpenClash + 修复 tmp + 重建 apk 索引)
         run: |
-          cp luci-app-openclash.apk immortalwrt-imagebuilder-25.12.2-mediatek-filogic.Linux-x86_64/packages/
+          IB="immortalwrt-imagebuilder-25.12.2-mediatek-filogic.Linux-x86_64"
+          mkdir -p "$IB/tmp"
+          cp luci-app-openclash.apk "$IB/packages/"
+          echo "--- packages/ 内容 ---"
+          ls -la "$IB/packages/" | head -20
+          echo "--- 查找可用的 apk 二进制 ---"
+          APKBIN="$(find "$IB" -type f -name apk 2>/dev/null | head -1)"
+          if [ -z "$APKBIN" ] && command -v apk >/dev/null 2>&1; then APKBIN="$(command -v apk)"; fi
+          echo "APKBIN=$APKBIN"
+          if [ -n "$APKBIN" ]; then
+            echo "--- 用 $APKBIN 重建 packages 索引 ---"
+            ( cd "$IB/packages" && "$APKBIN" index -o APKINDEX.tar.gz ./*.apk 2>&1 | head -5 || "$APKBIN" index ./*.apk 2>&1 | head -5 )
+            ls -la "$IB/packages/" | grep -i -E "index|adb" || echo "(未见索引文件)"
+          else
+            echo "未找到 apk 工具,跳过索引重建"
+          fi
 
       - name: 编译定制固件
         working-directory: immortalwrt-imagebuilder-25.12.2-mediatek-filogic.Linux-x86_64
         run: |
           make image \
             PROFILE="xiaomi_redmi-router-ax6000-ubootmod" \
-            PACKAGES="luci-app-openclash curl ca-bundle libustream-openssl coreutils-nohup bash ip-full luci-app-tailscale-community tailscale luci-app-watchcat luci-app-wol wakeonlan" \
-            IMAGES="sysupgrade"
+            PACKAGES="luci-app-openclash bash dnsmasq-full curl ca-bundle ip-full ruby ruby-yaml kmod-tun kmod-inet-diag unzip kmod-nft-tproxy luci-compat luci-app-tailscale-community tailscale luci-app-watchcat luci-app-wol wakeonlan" \
+            IMAGES="sysupgrade" 2>&1 | tail -60
 
       - name: 上传固件成果
         uses: actions/upload-artifact@v4
